@@ -451,10 +451,16 @@
           </h2>
           <p class="text-xs text-slate-400 mt-0.5">今日・今週・今月の目標達成状況と、勉強と遊びのバランスを振り返れます。</p>
         </div>
-        <button onclick="openSettingsModal()" class="text-xs font-bold text-indigo-400 hover:text-indigo-300 flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800">
-          <i data-lucide="sliders-horizontal" class="w-3.5 h-3.5"></i>
-          <span>目標STを変更</span>
-        </button>
+        <div class="flex flex-wrap items-center gap-2">
+          <button id="btn-copy-ai-report" onclick="copyAILinkReport()" class="text-xs font-bold text-emerald-300 hover:text-emerald-200 flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 transition active:scale-95">
+            <i data-lucide="clipboard-copy" class="w-3.5 h-3.5"></i>
+            <span>AI連携用にコピー</span>
+          </button>
+          <button onclick="openSettingsModal()" class="text-xs font-bold text-indigo-400 hover:text-indigo-300 flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800">
+            <i data-lucide="sliders-horizontal" class="w-3.5 h-3.5"></i>
+            <span>目標STを変更</span>
+          </button>
+        </div>
       </div>
 
       <!-- 今日 / 今週 / 今月 の3カード -->
@@ -948,6 +954,33 @@
         <span class="text-xs text-slate-400">すべてのデータを初期状態に戻す</span>
         <button onclick="requestResetData()" class="px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-bold text-rose-300">
           データ初期化
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== モーダル: AI連携レポート手動コピー ==================== -->
+  <div id="modal-ai-report-fallback" class="fixed inset-0 z-[55] hidden items-center justify-center p-4 bg-slate-950/85 backdrop-blur-sm">
+    <div class="w-full max-w-lg rounded-2xl bg-slate-900 border border-emerald-500/40 p-5 shadow-2xl space-y-4 animate-pop">
+      <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+        <h3 class="text-base font-extrabold text-white flex items-center gap-2">
+          <i data-lucide="clipboard-copy" class="w-5 h-5 text-emerald-400"></i>
+          AI連携レポート（手動コピー）
+        </h3>
+        <button onclick="closeModal('modal-ai-report-fallback')" class="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+      <p class="text-xs text-slate-300 leading-relaxed">
+        クリップボードへの自動コピーができなかったため、下のテキストを選択してコピーしてください。
+      </p>
+      <textarea id="ai-report-fallback-text" readonly rows="14" class="w-full px-3.5 py-3 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-slate-100 leading-relaxed focus:outline-none focus:border-emerald-500"></textarea>
+      <div class="flex items-center justify-end gap-2">
+        <button type="button" onclick="selectAILinkReportText()" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white transition active:scale-95">
+          すべて選択
+        </button>
+        <button type="button" onclick="closeModal('modal-ai-report-fallback')" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-300">
+          閉じる
         </button>
       </div>
     </div>
@@ -1579,6 +1612,7 @@
       state.logs.unshift({
         id: 'log_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
         type: 'quest',
+        questId: q.id,
         timestamp: now.getTime(),
         dateKey: getDateKey(now),
         weekKey: getWeekKey(now),
@@ -1713,6 +1747,7 @@
         id: logId,
         type: 'todo',
         todoId: t.id,
+        dueDate: t.dueDate || '',
         timestamp: now.getTime(),
         dateKey: getDateKey(now),
         weekKey: getWeekKey(now),
@@ -2234,6 +2269,203 @@
         closeModal('modal-settings');
         showToast('データを初期化しました', 'info');
       });
+    }
+
+    // -------------------------------------------------------------------------
+    // AI連携レポート出力 (Phase 1)
+    // -------------------------------------------------------------------------
+    const AI_REPORT_HEADER = '# StaminaQuest AI連携レポート';
+    const AI_REPORT_EMPTY_LINE = '- なし';
+    const AI_REPORT_EMPTY_VALUE = 'なし';
+    const AI_REPORT_TODO_TITLE_PREFIX = /^\[ToDo\]\s*/;
+    const AI_REPORT_COPIED_TOAST = 'AI連携レポートをコピーしました';
+    const AI_REPORT_FALLBACK_MODAL_ID = 'modal-ai-report-fallback';
+    const AI_REPORT_MOKO_FOOTER = [
+      '## モコへの依頼',
+      'この記録をナレッジベースに反映してください。',
+      '- v_ で始まるIDのToDoは、ナレッジベース側の元項目に完了チェックを返してください。',
+      '- 本日の分は日記の記録として追記してください。',
+    ].join('\n');
+
+    /**
+     * 目的: クエストログから対応するクエストIDを解決する。
+     * @param {Object} log - クエスト実行ログオブジェクト
+     * @returns {string} クエストID（旧ログで欠損している場合はタイトル一致IDまたはログID）
+     * @remarks 既存データとの後方互換を保つため、questIdが無い旧ログも安全に処理する。
+     * @example
+     * const id = resolveQuestLogId(log);
+     */
+    function resolveQuestLogId(log) {
+      if (log.questId) return log.questId;
+      const matchedQuest = state.quests.find(q => q.title === log.title && q.category === log.category);
+      if (matchedQuest) return matchedQuest.id;
+      return log.id;
+    }
+
+    /**
+     * 目的: 完了クエストログをAI連携レポート用の1行Markdownに整形する。
+     * @param {Object} log - クエスト実行ログオブジェクト
+     * @returns {string} Markdown箇条書き行
+     * @remarks 先頭に必ず [ID] を付与する。
+     * @example
+     * formatCompletedQuestLine(questLog);
+     */
+    function formatCompletedQuestLine(log) {
+      const questId = resolveQuestLogId(log);
+      return `- [${questId}] ${log.title} / ${log.category} / ${log.cost} ST`;
+    }
+
+    /**
+     * 目的: 完了ToDoログをAI連携レポート用の1行Markdownに整形する。
+     * @param {Object} log - ToDo完了ログオブジェクト
+     * @returns {string} Markdown箇条書き行
+     * @remarks ログタイトル先頭の「[ToDo] 」は除去し、期限がある場合のみ「/ 期限 YYYY-MM-DD」を付与する。
+     * @example
+     * formatCompletedTodoLine(todoLog);
+     */
+    function formatCompletedTodoLine(log) {
+      const matchedTodo = log.todoId ? state.todos.find(t => t.id === log.todoId) : null;
+      const todoId = log.todoId || log.id;
+      const title = matchedTodo
+        ? matchedTodo.title
+        : String(log.title || '').replace(AI_REPORT_TODO_TITLE_PREFIX, '');
+      const dueDate = (matchedTodo ? matchedTodo.dueDate : log.dueDate) || '';
+      const dueSuffix = dueDate ? ` / 期限 ${dueDate}` : '';
+      return `- [${todoId}] ${title} / ${log.category} / ${log.cost} ST${dueSuffix}`;
+    }
+
+    /**
+     * 目的: 当日の達成ミッションID一覧を取得する。
+     * @param {string} todayKey - ローカル日付キー (YYYY-MM-DD)
+     * @returns {readonly string[]} 重複排除されたミッションID配列
+     * @remarks 当日条件を達成したデイリーミッション（未受取含む）と、当日報酬受取済みの全期間ミッションを対象とする。
+     * @example
+     * const ids = getAchievedMissionIdsForToday('2026-12-02');
+     */
+    function getAchievedMissionIdsForToday(todayKey) {
+      const dailyCompletedIds = state.missions
+        .filter(m => m.period === 'daily' && calcMissionProgress(m).isCompleted)
+        .map(m => m.id);
+      const claimedTodayIds = state.claimHistory
+        .filter(c => getDateKey(new Date(c.timestamp)) === todayKey)
+        .map(c => c.missionId);
+      return Array.from(new Set([...dailyCompletedIds, ...claimedTodayIds]));
+    }
+
+    /**
+     * 目的: 指定日（既定は今日）の活動記録からAI連携用Markdownレポートを生成する。
+     * @param {Date} [targetDate=new Date()] - 対象日
+     * @returns {string} 仕様どおりに整形されたMarkdownテキスト
+     * @remarks 完了クエスト・ToDoが0件の節は「- なし」を出力する。
+     * @example
+     * const markdown = buildAILinkReport();
+     */
+    function buildAILinkReport(targetDate = new Date()) {
+      const todayKey = getDateKey(targetDate);
+      const todayLogs = state.logs.filter(l => l.dateKey === todayKey).slice().reverse();
+      const questLogs = todayLogs.filter(l => l.type === 'quest');
+      const todoLogs = todayLogs.filter(l => l.type === 'todo');
+
+      const questLines = questLogs.length
+        ? questLogs.map(formatCompletedQuestLine)
+        : [AI_REPORT_EMPTY_LINE];
+      const todoLines = todoLogs.length
+        ? todoLogs.map(formatCompletedTodoLine)
+        : [AI_REPORT_EMPTY_LINE];
+
+      const stats = getStatsForDate(todayKey);
+      const achievedMissionIds = getAchievedMissionIdsForToday(todayKey);
+      const missionsText = achievedMissionIds.length
+        ? achievedMissionIds.join(', ')
+        : AI_REPORT_EMPTY_VALUE;
+      const streakDays = getEffectiveStreak();
+
+      return [
+        AI_REPORT_HEADER,
+        `date: ${todayKey}`,
+        '',
+        '## 本日の完了クエスト',
+        ...questLines,
+        '',
+        '## 本日の完了ToDo',
+        ...todoLines,
+        '',
+        '## 本日のサマリ',
+        `- 消費ST合計: ${stats.totalSt}（やるべきこと ${stats.dutySt} / 遊び ${stats.playSt}）`,
+        `- 目標リング: やるべきこと ${stats.dutySt}/${state.settings.dailyDutyGoal} ST / 合計 ${stats.totalSt}/${state.settings.dailyTotalGoal} ST`,
+        `- 達成ミッション: ${missionsText}`,
+        `- 連続ログイン: ${streakDays}日目`,
+        '',
+        AI_REPORT_MOKO_FOOTER,
+      ].join('\n');
+    }
+
+    /**
+     * 目的: Clipboard API を通じてテキストをクリップボードへ書き込む（外部境界）。
+     * @param {string} text - コピー対象テキスト
+     * @returns {Promise<{ ok: true } | { ok: false, error: Error }>} 書き込み結果
+     * @remarks Clipboard API 非対応または権限エラー時は例外を投げず失敗結果を返す。
+     * @example
+     * const res = await writeTextToClipboard('sample');
+     */
+    async function writeTextToClipboard(text) {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+        return { ok: false, error: new Error('Clipboard API unavailable') };
+      }
+      try {
+        await navigator.clipboard.writeText(text);
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err };
+      }
+    }
+
+    /**
+     * 目的: 自動コピー失敗時に手動コピー用モーダルを表示する。
+     * @param {string} reportText - 表示するMarkdownレポート本文
+     * @returns {void}
+     * @remarks iOS PWA等でのクリップボード書込失敗時のフォールバック導線。
+     * @example
+     * openAILinkReportFallbackModal(markdown);
+     */
+    function openAILinkReportFallbackModal(reportText) {
+      const textarea = document.getElementById('ai-report-fallback-text');
+      const modal = document.getElementById(AI_REPORT_FALLBACK_MODAL_ID);
+      textarea.value = reportText;
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+      lucide.createIcons();
+    }
+
+    /**
+     * 目的: 手動コピーモーダル内のレポートテキストを全選択する。
+     * @returns {void}
+     * @remarks モバイル端末でも選択しやすいよう focus / select / setSelectionRange を併用する。
+     * @example
+     * selectAILinkReportText();
+     */
+    function selectAILinkReportText() {
+      const textarea = document.getElementById('ai-report-fallback-text');
+      textarea.focus();
+      textarea.select();
+      textarea.setSelectionRange(0, textarea.value.length);
+    }
+
+    /**
+     * 目的: 当日分のAI連携レポートを生成しクリップボードへコピーする。
+     * @returns {Promise<void>}
+     * @remarks コピー成功時はトースト通知、失敗時は手動コピー用モーダルを開く。
+     * @example
+     * await copyAILinkReport();
+     */
+    async function copyAILinkReport() {
+      const reportText = buildAILinkReport();
+      const result = await writeTextToClipboard(reportText);
+      if (!result.ok) {
+        openAILinkReportFallbackModal(reportText);
+        return;
+      }
+      showToast(AI_REPORT_COPIED_TOAST, 'success');
     }
 
     // -------------------------------------------------------------------------
