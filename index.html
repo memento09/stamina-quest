@@ -925,7 +925,24 @@
         </details>
       </div>
 
-      <!-- 4. JSONバックアップ -->
+      <!-- 4. AI連携（feed.json マージ取り込み） -->
+      <div class="space-y-2.5 pt-3 border-t border-slate-800">
+        <h4 class="text-xs font-extrabold uppercase tracking-wider text-emerald-300">AI連携</h4>
+        <div>
+          <label for="set-feed-url" class="block text-[11px] font-bold text-slate-300 mb-1">フィードURL</label>
+          <div class="flex gap-2">
+            <input type="url" id="set-feed-url" onchange="saveFeedUrlSetting({ silent: true })" placeholder="feed.json のURLを入力" class="flex-1 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white focus:outline-none focus:border-emerald-500" />
+            <button type="button" onclick="saveFeedUrlSetting()" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-emerald-300 border border-slate-700 shrink-0">保存</button>
+          </div>
+          <p class="text-[11px] text-slate-400 mt-1">未設定の場合は取り込みを行いません。既存項目を消さずにIDでマージします。</p>
+        </div>
+        <button id="btn-import-feed" type="button" onclick="importFeedFromUrl()" class="w-full flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white transition active:scale-95">
+          <i data-lucide="refresh-cw" class="w-4 h-4"></i>
+          <span>フィードを取り込む</span>
+        </button>
+      </div>
+
+      <!-- 5. JSONバックアップ -->
       <div class="space-y-2.5 pt-3 border-t border-slate-800">
         <h4 class="text-xs font-extrabold uppercase tracking-wider text-amber-300">データバックアップ (JSON)</h4>
         <div class="grid grid-cols-2 gap-2">
@@ -949,7 +966,7 @@
         </div>
       </div>
 
-      <!-- 5. 初期化 -->
+      <!-- 6. 初期化 -->
       <div class="pt-3 border-t border-slate-800 flex items-center justify-between">
         <span class="text-xs text-slate-400">すべてのデータを初期状態に戻す</span>
         <button onclick="requestResetData()" class="px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-bold text-rose-300">
@@ -1026,6 +1043,7 @@
           weeklyDutyGoal: 450,      // 今週のやるべきこと目標
           monthlyDutyGoal: 1800,    // 今月のやるべきこと目標
           soundEnabled: true,
+          feedUrl: '',              // AI連携フィードURL（初期値は空、固定URLを持たない）
         },
         notifications: {
           enabled: false,
@@ -2128,6 +2146,7 @@
 
       document.getElementById('set-prefull-min').value = state.notifications.preFullMinutes;
       document.getElementById('set-streak-warn-time').value = state.notifications.streakWarnTime;
+      document.getElementById('set-feed-url').value = state.settings.feedUrl || '';
 
       const toggleBtn = document.getElementById('set-notif-toggle');
       if (state.notifications.enabled) {
@@ -2466,6 +2485,373 @@
         return;
       }
       showToast(AI_REPORT_COPIED_TOAST, 'success');
+    }
+
+    // -------------------------------------------------------------------------
+    // AI連携フィード取り込み (Phase 2)
+    // -------------------------------------------------------------------------
+    const AI_FEED_SUPPORTED_VERSION = 1;
+    const AI_FEED_INPUT_ID = 'set-feed-url';
+    const AI_FEED_SETTINGS_MODAL_ID = 'modal-settings';
+    const AI_FEED_EMPTY_URL_TOAST = 'フィードURLが設定されていません';
+    const AI_FEED_UNSUPPORTED_VERSION_TOAST = '対応していないフィードバージョンです（version: 1 のみ対応）';
+    const AI_FEED_FETCH_ERROR_TOAST = 'フィードの取得に失敗しました';
+    const AI_FEED_INVALID_FORMAT_TOAST = 'フィードのJSON形式が正しくありません';
+    const AI_FEED_URL_SAVED_TOAST = 'フィードURLを保存しました';
+    const AI_FEED_DEFAULT_TODO_COIN_RATE = 1.2;
+
+    /**
+     * 目的: 値がプレーンなオブジェクトかどうかを判定する。
+     * @param {unknown} value - 判定対象
+     * @returns {boolean} 配列・null以外のオブジェクトであれば true
+     * @remarks 外部JSONの型安全チェックに使用する。
+     * @example
+     * isPlainObject({ version: 1 }); // true
+     */
+    function isPlainObject(value) {
+      return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+    }
+
+    /**
+     * 目的: フィード項目のIDが有効な非空文字列かを判定する。
+     * @param {unknown} value - ID候補
+     * @returns {boolean} トリム後に1文字以上あれば true
+     * @remarks 想定外の型や空IDは無視するためのガード。
+     * @example
+     * isValidFeedItemId('v_t_001'); // true
+     */
+    function isValidFeedItemId(value) {
+      return typeof value === 'string' && value.trim().length > 0;
+    }
+
+    /**
+     * 目的: フィード項目の消費スタミナ値を正の整数へ正規化する。
+     * @param {unknown} value - cost値
+     * @returns {number | null} 正規化後の整数（不正な場合は null）
+     * @remarks 1未満または非数値は無効として扱う。
+     * @example
+     * normalizeFeedCost(30); // 30
+     */
+    function normalizeFeedCost(value) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+      const rounded = Math.round(value);
+      return rounded >= 1 ? rounded : null;
+    }
+
+    /**
+     * 目的: フィード項目の報酬値（QP/コイン）をカテゴリに応じて正規化する。
+     * @param {{ value: unknown, fallback: number, category: string }} params - 正規化パラメータ
+     * @returns {number} 正規化後の報酬値
+     * @remarks playカテゴリの報酬は常に0とする。
+     * @example
+     * normalizeFeedReward({ value: 25, fallback: 20, category: 'duty' });
+     */
+    function normalizeFeedReward({ value, fallback, category }) {
+      if (category === 'play') return 0;
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        return Math.max(0, Math.round(value));
+      }
+      return fallback;
+    }
+
+    /**
+     * 目的: フィード項目から新規クエストオブジェクトを生成する。
+     * @param {unknown} rawItem - フィード内のクエスト要素
+     * @returns {Object | null} 正常なら新規クエスト、必須項目不足なら null
+     * @remarks 想定外のフィールドはコピーせず無視する。
+     * @example
+     * buildNewQuestFromFeedItem({ id: 'v_q_ap', title: '過去問', category: 'duty', cost: 30 });
+     */
+    function buildNewQuestFromFeedItem(rawItem) {
+      if (!isPlainObject(rawItem) || !isValidFeedItemId(rawItem.id)) return null;
+      const title = typeof rawItem.title === 'string' ? rawItem.title.trim() : '';
+      const cost = normalizeFeedCost(rawItem.cost);
+      if (!title || cost === null) return null;
+
+      const category = rawItem.category === 'play' ? 'play' : 'duty';
+      const qpReward = normalizeFeedReward({ value: rawItem.qpReward, fallback: cost, category });
+      const coinReward = normalizeFeedReward({ value: rawItem.coinReward, fallback: cost, category });
+      return { id: rawItem.id.trim(), title, category, cost, qpReward, coinReward };
+    }
+
+    /**
+     * 目的: フィード項目から新規ToDoオブジェクトを生成する。
+     * @param {unknown} rawItem - フィード内のToDo要素
+     * @returns {Object | null} 正常なら新規ToDo、必須項目不足なら null
+     * @remarks 必ず completed: false, completedAt: null, logId: null で生成し、想定外フィールドは無視する。
+     * @example
+     * buildNewTodoFromFeedItem({ id: 'v_t_001', title: '受験申込', category: 'duty', cost: 20 });
+     */
+    function buildNewTodoFromFeedItem(rawItem) {
+      if (!isPlainObject(rawItem) || !isValidFeedItemId(rawItem.id)) return null;
+      const title = typeof rawItem.title === 'string' ? rawItem.title.trim() : '';
+      const cost = normalizeFeedCost(rawItem.cost);
+      if (!title || cost === null) return null;
+
+      const category = rawItem.category === 'play' ? 'play' : 'duty';
+      const defaultCoin = Math.round(cost * AI_FEED_DEFAULT_TODO_COIN_RATE);
+      const coinReward = normalizeFeedReward({ value: rawItem.coinReward, fallback: defaultCoin, category });
+      const dueDate = typeof rawItem.dueDate === 'string' ? rawItem.dueDate.trim() : '';
+      return {
+        id: rawItem.id.trim(),
+        title,
+        category,
+        cost,
+        coinReward,
+        dueDate,
+        completed: false,
+        completedAt: null,
+        logId: null,
+      };
+    }
+
+    /**
+     * 目的: 既存クエストに対してフィード項目をマージする。
+     * @param {{ existing: Object, feedItem: Object }} params - 既存項目とフィード項目
+     * @returns {{ updated: boolean, item: Object }} 更新有無と結果項目
+     * @remarks マージ規則に従い title と cost のみを更新対象とする。
+     * @example
+     * mergeQuestItem({ existing: quest, feedItem: rawQuest });
+     */
+    function mergeQuestItem({ existing, feedItem }) {
+      const nextTitle = typeof feedItem.title === 'string' && feedItem.title.trim()
+        ? feedItem.title.trim()
+        : existing.title;
+      const parsedCost = normalizeFeedCost(feedItem.cost);
+      const nextCost = parsedCost !== null ? parsedCost : existing.cost;
+      const changed = nextTitle !== existing.title || nextCost !== existing.cost;
+      if (!changed) return { updated: false, item: existing };
+      return { updated: true, item: { ...existing, title: nextTitle, cost: nextCost } };
+    }
+
+    /**
+     * 目的: 既存ToDoに対してフィード項目をマージする。
+     * @param {{ existing: Object, feedItem: Object }} params - 既存項目とフィード項目
+     * @returns {{ updated: boolean, item: Object }} 更新有無と結果項目
+     * @remarks 完了済みToDoは一切変更しない。未完了時のみ title / cost / dueDate を更新する。
+     * @example
+     * mergeTodoItem({ existing: todo, feedItem: rawTodo });
+     */
+    function mergeTodoItem({ existing, feedItem }) {
+      if (existing.completed) return { updated: false, item: existing };
+      const nextTitle = typeof feedItem.title === 'string' && feedItem.title.trim()
+        ? feedItem.title.trim()
+        : existing.title;
+      const parsedCost = normalizeFeedCost(feedItem.cost);
+      const nextCost = parsedCost !== null ? parsedCost : existing.cost;
+      const nextDueDate = typeof feedItem.dueDate === 'string'
+        ? feedItem.dueDate.trim()
+        : existing.dueDate;
+      const changed = nextTitle !== existing.title
+        || nextCost !== existing.cost
+        || nextDueDate !== existing.dueDate;
+      if (!changed) return { updated: false, item: existing };
+      return {
+        updated: true,
+        item: { ...existing, title: nextTitle, cost: nextCost, dueDate: nextDueDate },
+      };
+    }
+
+    /**
+     * 目的: 新規フィード項目を生成して蓄積配列へ追加する。
+     * @param {{ acc: { items: readonly Object[], added: number, updated: number }, feedItem: Object, buildNewItem: Function }} params - 集約状態と生成関数
+     * @returns {{ items: readonly Object[], added: number, updated: number }} 更新後の集約状態
+     * @remarks 必須項目が不正な場合は蓄積状態を変更せずそのまま返す。
+     * @example
+     * appendNewFeedItem({ acc, feedItem, buildNewItem: buildNewQuestFromFeedItem });
+     */
+    function appendNewFeedItem({ acc, feedItem, buildNewItem }) {
+      const created = buildNewItem(feedItem);
+      if (!created) return acc;
+      return { items: [...acc.items, created], added: acc.added + 1, updated: acc.updated };
+    }
+
+    /**
+     * 目的: 単一のフィード項目を蓄積配列にマージまたは追加する。
+     * @param {{ acc: { items: readonly Object[], added: number, updated: number }, feedItem: unknown, buildNewItem: Function, mergeExistingItem: Function }} params - 集約状態と処理関数
+     * @returns {{ items: readonly Object[], added: number, updated: number }} 更新後の集約状態
+     * @remarks 既存項目は削除せず、ID一致時のみ差し替える。
+     * @example
+     * applySingleFeedItem({ acc, feedItem, buildNewItem, mergeExistingItem });
+     */
+    function applySingleFeedItem({ acc, feedItem, buildNewItem, mergeExistingItem }) {
+      if (!isPlainObject(feedItem) || !isValidFeedItemId(feedItem.id)) return acc;
+      const targetId = feedItem.id.trim();
+      const existingIndex = acc.items.findIndex(item => item.id === targetId);
+      if (existingIndex === -1) {
+        return appendNewFeedItem({ acc, feedItem, buildNewItem });
+      }
+
+      const merged = mergeExistingItem({ existing: acc.items[existingIndex], feedItem });
+      if (!merged.updated) return acc;
+      const nextItems = acc.items.map((item, idx) => (idx === existingIndex ? merged.item : item));
+      return { items: nextItems, added: acc.added, updated: acc.updated + 1 };
+    }
+
+    /**
+     * 目的: クエストまたはToDoの配列にフィード配列をマージする。
+     * @param {{ currentItems: readonly Object[], feedItems: unknown, buildNewItem: Function, mergeExistingItem: Function }} params - 既存配列とフィード配列
+     * @returns {{ items: readonly Object[], added: number, updated: number }} マージ結果
+     * @remarks feedItems が配列でない場合は既存配列をそのまま返す。
+     * @example
+     * mergeFeedCollection({ currentItems: state.quests, feedItems: feed.quests, buildNewItem: buildNewQuestFromFeedItem, mergeExistingItem: mergeQuestItem });
+     */
+    function mergeFeedCollection({ currentItems, feedItems, buildNewItem, mergeExistingItem }) {
+      if (!Array.isArray(feedItems)) {
+        return { items: currentItems, added: 0, updated: 0 };
+      }
+      return feedItems.reduce(
+        (acc, feedItem) => applySingleFeedItem({ acc, feedItem, buildNewItem, mergeExistingItem }),
+        { items: currentItems, added: 0, updated: 0 }
+      );
+    }
+
+    /**
+     * 目的: 検証済みフィードオブジェクトを state.quests / state.todos にマージ反映する。
+     * @param {unknown} feedData - パース済みフィードJSON
+     * @returns {{ ok: true, added: number, updated: number } | { ok: false, reason: string }} マージ結果
+     * @remarks version !== 1 の場合は一切変更しない。logs / stamina / profile / missions / rewards / settings には一切触れない。
+     * @example
+     * const res = mergeFeedIntoState(parsedFeed);
+     */
+    function mergeFeedIntoState(feedData) {
+      if (!isPlainObject(feedData)) {
+        return { ok: false, reason: 'invalid_format' };
+      }
+      if (feedData.version !== AI_FEED_SUPPORTED_VERSION) {
+        return { ok: false, reason: 'unsupported_version' };
+      }
+
+      const questResult = mergeFeedCollection({
+        currentItems: state.quests,
+        feedItems: feedData.quests,
+        buildNewItem: buildNewQuestFromFeedItem,
+        mergeExistingItem: mergeQuestItem,
+      });
+      const todoResult = mergeFeedCollection({
+        currentItems: state.todos,
+        feedItems: feedData.todos,
+        buildNewItem: buildNewTodoFromFeedItem,
+        mergeExistingItem: mergeTodoItem,
+      });
+
+      state.quests = questResult.items;
+      state.todos = todoResult.items;
+      return {
+        ok: true,
+        added: questResult.added + todoResult.added,
+        updated: questResult.updated + todoResult.updated,
+      };
+    }
+
+    /**
+     * 目的: JSON文字列を安全にパースする（外部境界）。
+     * @param {string} rawText - レスポンステキスト
+     * @returns {{ ok: true, data: unknown } | { ok: false, reason: 'invalid_format' }} パース結果
+     * @remarks 構文不正時は例外を投げず失敗結果を返す。
+     * @example
+     * const parsed = parseJsonSafe('{"version":1}');
+     */
+    function parseJsonSafe(rawText) {
+      try {
+        return { ok: true, data: JSON.parse(rawText) };
+      } catch (err) {
+        return { ok: false, reason: 'invalid_format' };
+      }
+    }
+
+    /**
+     * 目的: 指定URLからフィードJSONを取得してパースする（外部境界）。
+     * @param {string} url - 取得先URL
+     * @returns {Promise<{ ok: true, data: unknown } | { ok: false, reason: 'fetch_error' | 'invalid_format' }>} 取得結果
+     * @remarks HTTPエラーやネットワーク障害時は例外を投げず失敗結果を返す。
+     * @example
+     * const res = await fetchFeedJson('https://example.com/feed.json');
+     */
+    async function fetchFeedJson(url) {
+      try {
+        const response = await fetch(url, { cache: 'no-store' });
+        if (!response.ok) {
+          return { ok: false, reason: 'fetch_error' };
+        }
+        const rawText = await response.text();
+        return parseJsonSafe(rawText);
+      } catch (err) {
+        return { ok: false, reason: 'fetch_error' };
+      }
+    }
+
+    /**
+     * 目的: 設定モーダルの入力欄から state.settings.feedUrl を保存する。
+     * @param {{ silent?: boolean }} [options={}] - トースト抑制オプション
+     * @returns {string} 保存されたトリム済みフィードURL
+     * @remarks settings の他項目には一切触れない。
+     * @example
+     * saveFeedUrlSetting();
+     */
+    function saveFeedUrlSetting(options = {}) {
+      const input = document.getElementById(AI_FEED_INPUT_ID);
+      const nextUrl = input ? String(input.value || '').trim() : '';
+      state.settings.feedUrl = nextUrl;
+      saveState();
+      if (!options.silent) {
+        showToast(AI_FEED_URL_SAVED_TOAST, 'success');
+      }
+      return nextUrl;
+    }
+
+    /**
+     * 目的: 設定モーダルが開いている場合のみ入力欄のフィードURLを state に同期する。
+     * @returns {void}
+     * @remarks 入力欄にURLを入れてそのまま「フィードを取り込む」を押す操作に対応する。
+     * @example
+     * syncFeedUrlFromOpenModal();
+     */
+    function syncFeedUrlFromOpenModal() {
+      const modal = document.getElementById(AI_FEED_SETTINGS_MODAL_ID);
+      if (!modal || modal.classList.contains('hidden')) return;
+      saveFeedUrlSetting({ silent: true });
+    }
+
+    /**
+     * 目的: 設定されたフィードURLから feed.json を取得し、state にマージ取り込みする。
+     * @returns {Promise<{ ok: boolean, reason?: string, added?: number, updated?: number }>} 取り込み結果
+     * @remarks feedUrl が空の場合は一切取得せずトースト通知のみで終了する。
+     * @example
+     * await importFeedFromUrl();
+     */
+    async function importFeedFromUrl() {
+      syncFeedUrlFromOpenModal();
+      const feedUrl = String(state.settings.feedUrl || '').trim();
+      if (!feedUrl) {
+        showToast(AI_FEED_EMPTY_URL_TOAST, 'warning');
+        return { ok: false, reason: 'empty_url' };
+      }
+
+      const fetched = await fetchFeedJson(feedUrl);
+      if (!fetched.ok) {
+        const msg = fetched.reason === 'invalid_format'
+          ? AI_FEED_INVALID_FORMAT_TOAST
+          : AI_FEED_FETCH_ERROR_TOAST;
+        showToast(msg, 'error');
+        return fetched;
+      }
+
+      const merged = mergeFeedIntoState(fetched.data);
+      if (!merged.ok) {
+        const msg = merged.reason === 'unsupported_version'
+          ? AI_FEED_UNSUPPORTED_VERSION_TOAST
+          : AI_FEED_INVALID_FORMAT_TOAST;
+        showToast(msg, 'warning');
+        return merged;
+      }
+
+      saveState();
+      renderQuests();
+      renderTodos();
+      lucide.createIcons();
+      showToast(`フィードを取り込みました（追加${merged.added}件・更新${merged.updated}件）`, 'success');
+      return merged;
     }
 
     // -------------------------------------------------------------------------
